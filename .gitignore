@@ -1,0 +1,12 @@
+# Never commit real Chrome state or backups.
+Local State
+Local State.*
+*.bak
+*.log
+*.tmp
+
+# Editor and OS files.
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
