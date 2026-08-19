@@ -2,7 +2,7 @@
 
 Chrome 里的 Gemini 入口又没了？这个 Windows 小工具会把相关的三个本地字段恢复成 `true / us / us`。
 
-[中文](README.md) · [English](README_EN.md)
+[中文](README.md) · [English](README_EN.md) · [下载 v1.0.0](https://github.com/laoshiaikeshui/gemini-in-chrome-recovery/releases/tag/v1.0.0)
 
 ![Gemini in Chrome 一键恢复概览](docs/assets/gemini-chrome-recovery-overview.png)
 

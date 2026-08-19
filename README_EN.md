@@ -2,7 +2,7 @@
 
 Did Gemini disappear from Chrome again? This small Windows tool puts the three related values in Chrome's local state back to `true / us / us`.
 
-[中文](README.md) · [English](README_EN.md)
+[中文](README.md) · [English](README_EN.md) · [Download v1.0.0](https://github.com/laoshiaikeshui/gemini-in-chrome-recovery/releases/tag/v1.0.0)
 
 ![Gemini in Chrome Recovery overview](docs/assets/gemini-chrome-recovery-overview.png)
 
