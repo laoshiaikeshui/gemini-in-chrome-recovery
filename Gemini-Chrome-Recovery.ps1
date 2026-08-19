@@ -25,9 +25,9 @@ if ([string]::IsNullOrWhiteSpace($ChromeUserDataPath)) {
 
 $script:TargetCountry = 'us'
 $script:LastExitCode = 0
-$script:EligiblePattern = '(?<prefix>"is_glic_eligible"\s*:\s*)(?<value>true|false)'
-$script:CountryPattern = '(?<prefix>"variations_country"\s*:\s*")(?<value>[^"]*)(?<suffix>")'
-$script:PermanentCountryPattern = '(?<prefix>"variations_permanent_consistency_country"\s*:\s*\[\s*"[^"]*"\s*,\s*")(?<value>[^"]*)(?<suffix>"\s*\])'
+$script:EligiblePattern = '(?<prefix>(?<!\\)"is_glic_eligible"\s*:\s*)(?<value>true|false)'
+$script:CountryPattern = '(?<prefix>(?<!\\)"variations_country"\s*:\s*")(?<value>[^"]*)(?<suffix>")'
+$script:PermanentCountryPattern = '(?<prefix>(?<!\\)"variations_permanent_consistency_country"\s*:\s*\[\s*"[^"]*"\s*,\s*")(?<value>[^"]*)(?<suffix>"\s*\])'
 
 function Get-ToolPaths {
     param([Parameter(Mandatory = $true)][string]$UserDataPath)
@@ -187,14 +187,63 @@ function Test-FileHasUtf8Bom {
     param([Parameter(Mandatory = $true)][string]$Path)
 
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    return ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($stream.Length -lt 3) { return $false }
+        return ($stream.ReadByte() -eq 0xEF -and $stream.ReadByte() -eq 0xBB -and $stream.ReadByte() -eq 0xBF)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-FileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Restore-OriginalTargetFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$RollbackPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedHash
+    )
+
+    if (-not (Test-Path -LiteralPath $RollbackPath)) {
+        throw "找不到自动回滚文件：$RollbackPath"
+    }
+
+    $directory = Split-Path -Parent $TargetPath
+    $restoreCopyPath = Join-Path $directory ('.gemini-chrome-recovery.' + [guid]::NewGuid().ToString('N') + '.restore.tmp')
+    $displacedTargetPath = Join-Path $directory ('.gemini-chrome-recovery.' + [guid]::NewGuid().ToString('N') + '.failed-target.tmp')
+    $restoreSucceeded = $false
+    try {
+        [System.IO.File]::Copy($RollbackPath, $restoreCopyPath, $false)
+        if (Test-Path -LiteralPath $TargetPath) {
+            [System.IO.File]::Replace($restoreCopyPath, $TargetPath, $displacedTargetPath, $true)
+        } else {
+            [System.IO.File]::Move($restoreCopyPath, $TargetPath)
+        }
+
+        if ((Get-FileSha256 -Path $TargetPath) -ne $ExpectedHash) {
+            throw '自动回滚后的文件哈希与原文件不一致。'
+        }
+        $restoreSucceeded = $true
+    } finally {
+        if (Test-Path -LiteralPath $restoreCopyPath) {
+            Remove-Item -LiteralPath $restoreCopyPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($restoreSucceeded -and (Test-Path -LiteralPath $displacedTargetPath)) {
+            Remove-Item -LiteralPath $displacedTargetPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Write-JsonAtomically {
     param(
         [Parameter(Mandatory = $true)][string]$TargetPath,
-        [Parameter(Mandatory = $true)][string]$Text
+        [Parameter(Mandatory = $true)][string]$Text,
+        [scriptblock]$PostReplaceValidation = $null
     )
 
     $directory = Split-Path -Parent $TargetPath
@@ -207,30 +256,60 @@ function Write-JsonAtomically {
     $rollbackPath = Join-Path $directory ('.gemini-chrome-recovery.' + $operationId + '.rollback')
     $useBom = Test-FileHasUtf8Bom -Path $TargetPath
     $encoding = New-Object System.Text.UTF8Encoding($useBom)
-    $replaceSucceeded = $false
+    $targetExisted = Test-Path -LiteralPath $TargetPath
+    $originalHash = if ($targetExisted) { Get-FileSha256 -Path $TargetPath } else { '' }
+    $replaceApplied = $false
+    $operationSucceeded = $false
+    $rollbackRestored = $false
 
     try {
         [System.IO.File]::WriteAllText($temporaryPath, $Text, $encoding)
         $temporaryText = Read-TextFile -Path $temporaryPath
-        if (-not (Test-JsonText -Text $temporaryText)) {
+        if ($temporaryText -cne $Text -or -not (Test-JsonText -Text $temporaryText)) {
             throw '临时文件 JSON 校验失败。'
         }
 
-        if (Test-Path -LiteralPath $TargetPath) {
+        if ($targetExisted) {
             [System.IO.File]::Replace($temporaryPath, $TargetPath, $rollbackPath, $true)
         } else {
             [System.IO.File]::Move($temporaryPath, $TargetPath)
         }
+        $replaceApplied = $true
+
         $writtenText = Read-TextFile -Path $TargetPath
-        if (-not (Test-JsonText -Text $writtenText)) {
-            throw '原子替换后的目标文件 JSON 校验失败。'
+        if ($writtenText -cne $Text -or -not (Test-JsonText -Text $writtenText)) {
+            throw '原子替换后的目标文件与已验证内容不一致。'
         }
-        $replaceSucceeded = $true
+        if ($null -ne $PostReplaceValidation) {
+            & $PostReplaceValidation $TargetPath
+        }
+        $operationSucceeded = $true
+    } catch {
+        $failureMessage = $_.Exception.Message
+        $rollbackMayBeNeeded = $replaceApplied -or ($targetExisted -and (Test-Path -LiteralPath $rollbackPath))
+        if ($rollbackMayBeNeeded) {
+            try {
+                if ($targetExisted) {
+                    Restore-OriginalTargetFile -TargetPath $TargetPath -RollbackPath $rollbackPath -ExpectedHash $originalHash
+                } elseif (Test-Path -LiteralPath $TargetPath) {
+                    Remove-Item -LiteralPath $TargetPath -Force
+                    if (Test-Path -LiteralPath $TargetPath) {
+                        throw '无法删除本次操作新建的目标文件。'
+                    }
+                }
+                $rollbackRestored = $true
+            } catch {
+                $rollbackFailure = $_.Exception.Message
+                throw "写入失败，自动回滚也失败。原错误：$failureMessage；回滚错误：$rollbackFailure；请保留并检查：$rollbackPath"
+            }
+            throw "写入失败，已自动恢复原文件。原错误：$failureMessage"
+        }
+        throw
     } finally {
         if (Test-Path -LiteralPath $temporaryPath) {
             Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
         }
-        if ($replaceSucceeded -and (Test-Path -LiteralPath $rollbackPath)) {
+        if (($operationSucceeded -or $rollbackRestored) -and (Test-Path -LiteralPath $rollbackPath)) {
             Remove-Item -LiteralPath $rollbackPath -Force -ErrorAction SilentlyContinue
         }
     }
@@ -239,37 +318,72 @@ function Write-JsonAtomically {
 function Replace-FileAtomicallyFromFile {
     param(
         [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$TargetPath
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [scriptblock]$PostReplaceValidation = $null
     )
 
     $directory = Split-Path -Parent $TargetPath
     $operationId = [guid]::NewGuid().ToString('N')
     $temporaryPath = Join-Path $directory ('.gemini-chrome-recovery.' + $operationId + '.tmp')
     $rollbackPath = Join-Path $directory ('.gemini-chrome-recovery.' + $operationId + '.rollback')
-    $replaceSucceeded = $false
+    $targetExisted = Test-Path -LiteralPath $TargetPath
+    $originalHash = if ($targetExisted) { Get-FileSha256 -Path $TargetPath } else { '' }
+    $sourceHash = Get-FileSha256 -Path $SourcePath
+    $replaceApplied = $false
+    $operationSucceeded = $false
+    $rollbackRestored = $false
 
     try {
         [System.IO.File]::Copy($SourcePath, $temporaryPath, $false)
         $temporaryText = Read-TextFile -Path $temporaryPath
-        if (-not (Test-JsonText -Text $temporaryText)) {
+        if (-not (Test-JsonText -Text $temporaryText) -or (Get-FileSha256 -Path $temporaryPath) -ne $sourceHash) {
             throw '备份副本 JSON 校验失败。'
         }
+        if ((Get-FileSha256 -Path $SourcePath) -ne $sourceHash) {
+            throw '备份文件在读取期间发生变化，工具未作修改。'
+        }
 
-        if (Test-Path -LiteralPath $TargetPath) {
+        if ($targetExisted) {
             [System.IO.File]::Replace($temporaryPath, $TargetPath, $rollbackPath, $true)
         } else {
             [System.IO.File]::Move($temporaryPath, $TargetPath)
         }
+        $replaceApplied = $true
+
         $restoredText = Read-TextFile -Path $TargetPath
-        if (-not (Test-JsonText -Text $restoredText)) {
-            throw '完整恢复后的目标文件 JSON 校验失败。'
+        if (-not (Test-JsonText -Text $restoredText) -or (Get-FileSha256 -Path $TargetPath) -ne $sourceHash) {
+            throw '完整恢复后的目标文件与原始备份不一致。'
         }
-        $replaceSucceeded = $true
+        if ($null -ne $PostReplaceValidation) {
+            & $PostReplaceValidation $TargetPath
+        }
+        $operationSucceeded = $true
+    } catch {
+        $failureMessage = $_.Exception.Message
+        $rollbackMayBeNeeded = $replaceApplied -or ($targetExisted -and (Test-Path -LiteralPath $rollbackPath))
+        if ($rollbackMayBeNeeded) {
+            try {
+                if ($targetExisted) {
+                    Restore-OriginalTargetFile -TargetPath $TargetPath -RollbackPath $rollbackPath -ExpectedHash $originalHash
+                } elseif (Test-Path -LiteralPath $TargetPath) {
+                    Remove-Item -LiteralPath $TargetPath -Force
+                    if (Test-Path -LiteralPath $TargetPath) {
+                        throw '无法删除本次操作新建的目标文件。'
+                    }
+                }
+                $rollbackRestored = $true
+            } catch {
+                $rollbackFailure = $_.Exception.Message
+                throw "完整恢复失败，自动回滚也失败。原错误：$failureMessage；回滚错误：$rollbackFailure；请保留并检查：$rollbackPath"
+            }
+            throw "完整恢复失败，已自动恢复操作前的文件。原错误：$failureMessage"
+        }
+        throw
     } finally {
         if (Test-Path -LiteralPath $temporaryPath) {
             Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
         }
-        if ($replaceSucceeded -and (Test-Path -LiteralPath $rollbackPath)) {
+        if (($operationSucceeded -or $rollbackRestored) -and (Test-Path -LiteralPath $rollbackPath)) {
             Remove-Item -LiteralPath $rollbackPath -Force -ErrorAction SilentlyContinue
         }
     }
@@ -293,6 +407,16 @@ function Assert-ChromeClosed {
         return $false
     }
     return $true
+}
+
+function Resolve-StageProcessCountOverride {
+    param(
+        [Parameter(Mandatory = $true)][int]$InitialOverride,
+        [Parameter(Mandatory = $true)][int]$StageOverride
+    )
+
+    if ($StageOverride -eq -2) { return $InitialOverride }
+    return $StageOverride
 }
 
 function Assert-StateFile {
@@ -329,15 +453,44 @@ function Ensure-OriginalBackup {
         throw '当前 Local State 无效，不能据此创建备份。'
     }
 
+    $directory = Split-Path -Parent $Paths.Backup
+    $temporaryBackupPath = Join-Path $directory ('.gemini-chrome-recovery.' + [guid]::NewGuid().ToString('N') + '.backup.tmp')
+    $backupCreated = $false
     try {
-        [System.IO.File]::Copy($Paths.LocalState, $Paths.Backup, $false)
-        $null = Assert-StateFile -Path $Paths.Backup -Label '新建备份'
+        $sourceText = Read-TextFile -Path $Paths.LocalState
+        if ($sourceText -cne $CurrentText) {
+            throw '当前 Local State 在校验后发生变化，未创建备份。请确认 Chrome 已彻底退出后重试。'
+        }
+        $sourceHash = Get-FileSha256 -Path $Paths.LocalState
+
+        [System.IO.File]::Copy($Paths.LocalState, $temporaryBackupPath, $false)
+        $temporaryBackup = Assert-StateFile -Path $temporaryBackupPath -Label '临时备份'
+        if ($temporaryBackup.Text -cne $CurrentText -or (Get-FileSha256 -Path $temporaryBackupPath) -ne $sourceHash) {
+            throw '临时备份与当前 Local State 不一致。'
+        }
+        if ((Get-FileSha256 -Path $Paths.LocalState) -ne $sourceHash) {
+            throw '当前 Local State 在备份期间发生变化，未创建备份。'
+        }
+        if (Test-Path -LiteralPath $Paths.Backup) {
+            throw '创建期间发现已有 Local State.bak；为避免覆盖，操作已停止。'
+        }
+
+        [System.IO.File]::Move($temporaryBackupPath, $Paths.Backup)
+        $backupCreated = $true
+        $newBackup = Assert-StateFile -Path $Paths.Backup -Label '新建备份'
+        if ($newBackup.Text -cne $CurrentText -or (Get-FileSha256 -Path $Paths.Backup) -ne $sourceHash) {
+            throw '新建备份与原始 Local State 不一致。'
+        }
         Write-Host "[备份] 已首次创建：$($Paths.Backup)" -ForegroundColor Green
     } catch {
-        if (Test-Path -LiteralPath $Paths.Backup) {
+        if ($backupCreated -and (Test-Path -LiteralPath $Paths.Backup)) {
             Remove-Item -LiteralPath $Paths.Backup -Force -ErrorAction SilentlyContinue
         }
         throw
+    } finally {
+        if (Test-Path -LiteralPath $temporaryBackupPath) {
+            Remove-Item -LiteralPath $temporaryBackupPath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -437,7 +590,9 @@ function Show-Status {
 function Invoke-Repair {
     param(
         [string]$UserDataPath = $ChromeUserDataPath,
-        [int]$ProcessCountOverride = -1
+        [int]$ProcessCountOverride = -1,
+        [int]$BeforeBackupProcessCountOverride = -2,
+        [int]$BeforeWriteProcessCountOverride = -2
     )
 
     $script:LastExitCode = 0
@@ -451,14 +606,14 @@ function Invoke-Repair {
             return $true
         }
 
-        Ensure-OriginalBackup -Paths $paths -CurrentText $state.Text
         $updatedText = Set-GlicTextValues -Text $state.Text -Eligible $true -Country $script:TargetCountry -PermanentCountry $script:TargetCountry
-        Write-JsonAtomically -TargetPath $paths.LocalState -Text $updatedText
+        $beforeBackupOverride = Resolve-StageProcessCountOverride -InitialOverride $ProcessCountOverride -StageOverride $BeforeBackupProcessCountOverride
+        if (-not (Assert-ChromeClosed -ProcessCountOverride $beforeBackupOverride)) { return $false }
+        Ensure-OriginalBackup -Paths $paths -CurrentText $state.Text
 
-        $verified = Assert-StateFile -Path $paths.LocalState -Label '修改后的 Local State'
-        if (-not (Test-GlicConfigured -Details $verified.Details)) {
-            throw '写入后的最终字段校验失败。'
-        }
+        $beforeWriteOverride = Resolve-StageProcessCountOverride -InitialOverride $ProcessCountOverride -StageOverride $BeforeWriteProcessCountOverride
+        if (-not (Assert-ChromeClosed -ProcessCountOverride $beforeWriteOverride)) { return $false }
+        Write-JsonAtomically -TargetPath $paths.LocalState -Text $updatedText
 
         Write-Host "`n[成功] Gemini 字段已恢复为 true / us / us。" -ForegroundColor Green
         Write-Host "原始备份保持不变：$($paths.Backup)" -ForegroundColor DarkCyan
@@ -473,7 +628,8 @@ function Invoke-Repair {
 function Invoke-Undo {
     param(
         [string]$UserDataPath = $ChromeUserDataPath,
-        [int]$ProcessCountOverride = -1
+        [int]$ProcessCountOverride = -1,
+        [int]$BeforeWriteProcessCountOverride = -2
     )
 
     $script:LastExitCode = 0
@@ -494,12 +650,9 @@ function Invoke-Undo {
         }
 
         $updatedText = Set-GlicTextValues -Text $state.Text -Eligible $targetEligible -Country $targetCountry -PermanentCountry $targetPermanentCountry
+        $beforeWriteOverride = Resolve-StageProcessCountOverride -InitialOverride $ProcessCountOverride -StageOverride $BeforeWriteProcessCountOverride
+        if (-not (Assert-ChromeClosed -ProcessCountOverride $beforeWriteOverride)) { return $false }
         Write-JsonAtomically -TargetPath $paths.LocalState -Text $updatedText
-
-        $verified = Assert-StateFile -Path $paths.LocalState -Label '撤销后的 Local State'
-        if (-not (Test-GlicValues -Details $verified.Details -Country $targetCountry -PermanentCountry $targetPermanentCountry -Eligible $targetEligible)) {
-            throw '撤销后的最终字段校验失败。'
-        }
 
         Write-Host "`n[成功] 仅三个 Gemini 字段已按原始备份撤销。" -ForegroundColor Green
         Write-Host '其他 Chrome 配置保持当前值，不会被旧备份覆盖。' -ForegroundColor DarkCyan
@@ -515,7 +668,8 @@ function Invoke-EmergencyRestore {
     param(
         [string]$UserDataPath = $ChromeUserDataPath,
         [string]$RestoreConfirmation = '',
-        [int]$ProcessCountOverride = -1
+        [int]$ProcessCountOverride = -1,
+        [int]$BeforeWriteProcessCountOverride = -2
     )
 
     $script:LastExitCode = 0
@@ -536,8 +690,9 @@ function Invoke-EmergencyRestore {
 
     try {
         $null = Assert-StateFile -Path $paths.Backup -Label '原始备份'
+        $beforeWriteOverride = Resolve-StageProcessCountOverride -InitialOverride $ProcessCountOverride -StageOverride $BeforeWriteProcessCountOverride
+        if (-not (Assert-ChromeClosed -ProcessCountOverride $beforeWriteOverride)) { return $false }
         Replace-FileAtomicallyFromFile -SourcePath $paths.Backup -TargetPath $paths.LocalState
-        $null = Assert-StateFile -Path $paths.LocalState -Label '完整恢复后的 Local State'
         Write-Host "`n[成功] 已从以下位置完整恢复：$($paths.Backup)" -ForegroundColor Green
         return $true
     } catch {
@@ -581,6 +736,7 @@ function Invoke-SelfTest {
         $repaired = Set-GlicTextValues -Text $baseText -Eligible $true -Country 'us' -PermanentCountry 'us'
         $repairedDetails = Get-GlicDetails -Text $repaired
         Assert-SelfTest -Condition (Test-GlicConfigured -Details $repairedDetails) -Name 'cn/false 可转换为 us/true'
+        Assert-SelfTest -Condition $repaired.Contains('"variations_permanent_consistency_country":["151.0.0.0","us"]') -Name '永久一致性字段保留原 Chrome 版本号'
 
         $repairedAgain = Set-GlicTextValues -Text $repaired -Eligible $true -Country 'us' -PermanentCountry 'us'
         Assert-SelfTest -Condition ($repairedAgain -ceq $repaired) -Name '已启用状态重复执行保持文本不变'
@@ -588,6 +744,16 @@ function Invoke-SelfTest {
         $multipleText = '{"variations_country":"cn","variations_permanent_consistency_country":["151","cn"],"is_glic_eligible":false,"nested":{"variations_country":"jp","variations_permanent_consistency_country":["150","jp"],"is_glic_eligible":false}}'
         $multipleRepaired = Set-GlicTextValues -Text $multipleText -Eligible $true -Country 'us' -PermanentCountry 'us'
         Assert-SelfTest -Condition (Test-GlicConfigured -Details (Get-GlicDetails -Text $multipleRepaired)) -Name '多个同名字段全部更新并通过校验'
+
+        $lookalikeText = '{"foo\"is_glic_eligible":false,"foo\"variations_country":"jp","foo\"variations_permanent_consistency_country":["149","jp"],"is_glic_eligible":false,"variations_country":"cn","variations_permanent_consistency_country":["151","cn"]}'
+        $lookalikeRepaired = Set-GlicTextValues -Text $lookalikeText -Eligible $true -Country 'us' -PermanentCountry 'us'
+        $lookalikeObject = ConvertFrom-Json -InputObject $lookalikeRepaired
+        $lookalikesPreserved = (
+            $lookalikeObject.'foo"is_glic_eligible' -eq $false -and
+            $lookalikeObject.'foo"variations_country' -eq 'jp' -and
+            $lookalikeObject.'foo"variations_permanent_consistency_country'[1] -eq 'jp'
+        )
+        Assert-SelfTest -Condition ($lookalikesPreserved -and (Test-GlicConfigured -Details (Get-GlicDetails -Text $lookalikeRepaired))) -Name '相似转义字段名不会被误改'
 
         $missingFieldRejected = $false
         try {
@@ -607,6 +773,30 @@ function Invoke-SelfTest {
         $afterBlockedHash = (Get-FileHash -LiteralPath $localStatePath -Algorithm SHA256).Hash
         Assert-SelfTest -Condition ($beforeBlockedHash -eq $afterBlockedHash -and -not (Test-Path -LiteralPath $backupPath)) -Name 'Chrome 运行时禁止写入和创建备份'
 
+        $beforeBackupRacePath = Join-Path $testRoot 'before-backup-race'
+        $beforeBackupRaceState = Join-Path $beforeBackupRacePath 'Local State'
+        $beforeBackupRaceBackup = Join-Path $beforeBackupRacePath 'Local State.bak'
+        Write-TestFixture -Path $beforeBackupRaceState -Text $baseText
+        $beforeBackupRaceHash = Get-FileSha256 -Path $beforeBackupRaceState
+        $beforeBackupRaceSucceeded = Invoke-Repair -UserDataPath $beforeBackupRacePath -ProcessCountOverride 0 -BeforeBackupProcessCountOverride 1
+        Assert-SelfTest -Condition (
+            -not $beforeBackupRaceSucceeded -and
+            (Get-FileSha256 -Path $beforeBackupRaceState) -eq $beforeBackupRaceHash -and
+            -not (Test-Path -LiteralPath $beforeBackupRaceBackup)
+        ) -Name 'Chrome 在校验后启动时禁止创建备份'
+
+        $beforeWriteRacePath = Join-Path $testRoot 'before-write-race'
+        $beforeWriteRaceState = Join-Path $beforeWriteRacePath 'Local State'
+        $beforeWriteRaceBackup = Join-Path $beforeWriteRacePath 'Local State.bak'
+        Write-TestFixture -Path $beforeWriteRaceState -Text $baseText
+        $beforeWriteRaceHash = Get-FileSha256 -Path $beforeWriteRaceState
+        $beforeWriteRaceSucceeded = Invoke-Repair -UserDataPath $beforeWriteRacePath -ProcessCountOverride 0 -BeforeBackupProcessCountOverride 0 -BeforeWriteProcessCountOverride 1
+        Assert-SelfTest -Condition (
+            -not $beforeWriteRaceSucceeded -and
+            (Get-FileSha256 -Path $beforeWriteRaceState) -eq $beforeWriteRaceHash -and
+            (Test-Path -LiteralPath $beforeWriteRaceBackup)
+        ) -Name 'Chrome 在备份后启动时禁止替换 Local State'
+
         $firstRepairSucceeded = Invoke-Repair -UserDataPath $casePath -ProcessCountOverride 0
         $firstRepairDetails = Get-GlicDetails -Text (Read-TextFile -Path $localStatePath)
         Assert-SelfTest -Condition ($firstRepairSucceeded -and (Test-Path -LiteralPath $backupPath) -and (Test-GlicConfigured -Details $firstRepairDetails)) -Name '缺少备份时首次修复会创建备份并完成修复'
@@ -616,6 +806,66 @@ function Invoke-SelfTest {
         $secondRepairSucceeded = Invoke-Repair -UserDataPath $casePath -ProcessCountOverride 0
         $backupHashAfterSecondRepair = (Get-FileHash -LiteralPath $backupPath -Algorithm SHA256).Hash
         Assert-SelfTest -Condition ($secondRepairSucceeded -and $backupHash -eq $backupHashAfterSecondRepair) -Name '已有 Local State.bak 永不覆盖'
+
+        $invalidBackupCasePath = Join-Path $testRoot 'invalid-backup'
+        $invalidBackupStatePath = Join-Path $invalidBackupCasePath 'Local State'
+        $invalidBackupPath = Join-Path $invalidBackupCasePath 'Local State.bak'
+        Write-TestFixture -Path $invalidBackupStatePath -Text $baseText
+        Write-TestFixture -Path $invalidBackupPath -Text '{broken'
+        $invalidStateHash = Get-FileSha256 -Path $invalidBackupStatePath
+        $invalidBackupHash = Get-FileSha256 -Path $invalidBackupPath
+        $invalidBackupRepairSucceeded = Invoke-Repair -UserDataPath $invalidBackupCasePath -ProcessCountOverride 0
+        Assert-SelfTest -Condition (
+            -not $invalidBackupRepairSucceeded -and
+            (Get-FileSha256 -Path $invalidBackupStatePath) -eq $invalidStateHash -and
+            (Get-FileSha256 -Path $invalidBackupPath) -eq $invalidBackupHash
+        ) -Name '无效的已有备份会终止操作且保持不变'
+
+        $rollbackCasePath = Join-Path $testRoot 'automatic-rollback'
+        $rollbackStatePath = Join-Path $rollbackCasePath 'Local State'
+        Write-TestFixture -Path $rollbackStatePath -Text $baseText
+        $rollbackOriginalHash = Get-FileSha256 -Path $rollbackStatePath
+        $rollbackReported = $false
+        try {
+            Write-JsonAtomically -TargetPath $rollbackStatePath -Text $repaired -PostReplaceValidation { throw '自测故障注入' }
+        } catch {
+            $rollbackReported = $_.Exception.Message.Contains('已自动恢复原文件')
+        }
+        $rollbackArtifacts = @(Get-ChildItem -LiteralPath $rollbackCasePath -Force | Where-Object { $_.Name -like '.gemini-chrome-recovery.*' })
+        Assert-SelfTest -Condition (
+            $rollbackReported -and
+            (Get-FileSha256 -Path $rollbackStatePath) -eq $rollbackOriginalHash -and
+            $rollbackArtifacts.Count -eq 0
+        ) -Name '字段写入后置校验失败会自动恢复原文件'
+
+        $fullRollbackCasePath = Join-Path $testRoot 'full-restore-rollback'
+        $fullRollbackStatePath = Join-Path $fullRollbackCasePath 'Local State'
+        $fullRollbackSourcePath = Join-Path $fullRollbackCasePath 'Local State.bak'
+        Write-TestFixture -Path $fullRollbackStatePath -Text $baseText
+        Write-TestFixture -Path $fullRollbackSourcePath -Text $repaired
+        $fullRollbackOriginalHash = Get-FileSha256 -Path $fullRollbackStatePath
+        $fullRollbackReported = $false
+        try {
+            Replace-FileAtomicallyFromFile -SourcePath $fullRollbackSourcePath -TargetPath $fullRollbackStatePath -PostReplaceValidation { throw '自测故障注入' }
+        } catch {
+            $fullRollbackReported = $_.Exception.Message.Contains('已自动恢复操作前的文件')
+        }
+        $fullRollbackArtifacts = @(Get-ChildItem -LiteralPath $fullRollbackCasePath -Force | Where-Object { $_.Name -like '.gemini-chrome-recovery.*' })
+        Assert-SelfTest -Condition (
+            $fullRollbackReported -and
+            (Get-FileSha256 -Path $fullRollbackStatePath) -eq $fullRollbackOriginalHash -and
+            $fullRollbackArtifacts.Count -eq 0
+        ) -Name '完整恢复后置校验失败会自动恢复操作前文件'
+
+        $bomCasePath = Join-Path $testRoot 'utf8-bom'
+        $bomStatePath = Join-Path $bomCasePath 'Local State'
+        [void][System.IO.Directory]::CreateDirectory($bomCasePath)
+        [System.IO.File]::WriteAllText($bomStatePath, $baseText, (New-Object System.Text.UTF8Encoding($true)))
+        Write-JsonAtomically -TargetPath $bomStatePath -Text $repaired
+        Assert-SelfTest -Condition (
+            (Test-FileHasUtf8Bom -Path $bomStatePath) -and
+            (Test-GlicConfigured -Details (Get-GlicDetails -Text (Read-TextFile -Path $bomStatePath)))
+        ) -Name '字段写入保留原文件 UTF-8 BOM'
 
         $currentText = Read-TextFile -Path $localStatePath
         $currentText = $currentText.Replace('"unrelated":"keep"', '"unrelated":"new-value"')
@@ -633,6 +883,17 @@ function Invoke-SelfTest {
 
         $emergencyRestoreSucceeded = Invoke-EmergencyRestore -UserDataPath $casePath -RestoreConfirmation 'RESTORE' -ProcessCountOverride 0
         Assert-SelfTest -Condition ($emergencyRestoreSucceeded -and (Read-TextFile -Path $localStatePath) -ceq (Read-TextFile -Path $backupPath)) -Name '紧急恢复可精确还原整份备份'
+
+        $missingStateCasePath = Join-Path $testRoot 'missing-local-state'
+        $missingStatePath = Join-Path $missingStateCasePath 'Local State'
+        $missingStateBackupPath = Join-Path $missingStateCasePath 'Local State.bak'
+        Write-TestFixture -Path $missingStateBackupPath -Text $baseText
+        $missingStateRestoreSucceeded = Invoke-EmergencyRestore -UserDataPath $missingStateCasePath -RestoreConfirmation 'RESTORE' -ProcessCountOverride 0
+        Assert-SelfTest -Condition (
+            $missingStateRestoreSucceeded -and
+            (Test-Path -LiteralPath $missingStatePath) -and
+            (Get-FileSha256 -Path $missingStatePath) -eq (Get-FileSha256 -Path $missingStateBackupPath)
+        ) -Name 'Local State 缺失时可从完整备份恢复'
 
         Write-Host "`n全部自测通过。测试数据位于临时目录，现已清理。" -ForegroundColor Green
         $script:LastExitCode = 0

@@ -13,11 +13,11 @@ This project is designed for a configuration that has already been confirmed to 
 ## Safety properties
 
 - Never edits Chrome registry policy, language settings, flags, extensions, or accounts.
-- Refuses all writes while any `chrome.exe` process is running.
+- Rechecks `chrome.exe` at operation start, before backup creation, and immediately before replacement; any positive check stops the operation.
 - Validates JSON before and after editing.
-- Replaces only the three exact fields; it does not deserialize and rewrite the entire file.
-- Creates `Local State.bak` once if it is missing and never overwrites an existing backup.
-- Uses a validated temporary file and same-directory atomic replacement.
+- Matches only the three exact, unescaped JSON properties without deserializing and rewriting the entire file.
+- Creates `Local State.bak` once through a validated same-directory temporary copy if it is missing and never overwrites an existing backup.
+- Uses a validated temporary file and same-directory atomic replacement. A failed post-replacement validation automatically restores the original file and verifies its hash.
 - Provides field-only undo for normal use and a separately confirmed full-file emergency restore.
 - Uses no network connection, administrator rights, package manager, or third-party dependency.
 
@@ -45,7 +45,7 @@ The default paths are printed every time:
 %LOCALAPPDATA%\Google\Chrome\User Data\Local State.bak
 ```
 
-If Chrome is still running, repair and restore operations stop without creating or changing files.
+If Chrome is already running when an operation starts, repair and restore stop without creating or changing files. If Chrome starts during an operation, the next pre-write check stops subsequent changes.
 
 ## Command line
 
@@ -94,7 +94,7 @@ Run the built-in fixture tests without touching real Chrome data:
 .\Gemini-Chrome-Recovery.cmd -Action SelfTest
 ```
 
-The tests cover repair, idempotency, multiple field occurrences, malformed or incomplete JSON, Chrome-process blocking, immutable backup behavior, field-only undo, and emergency-restore confirmation.
+The tests cover repair, version preservation, idempotency, multiple field occurrences, lookalike-property rejection, malformed or incomplete JSON, staged Chrome-process blocking, immutable and invalid backup behavior, injected-failure rollback, field-only undo, and emergency-restore confirmation.
 
 ## License
 

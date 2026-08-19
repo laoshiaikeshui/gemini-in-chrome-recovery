@@ -4,6 +4,7 @@ Local State.*
 *.bak
 *.log
 *.tmp
+.gemini-chrome-recovery.*
 
 # Editor and OS files.
 .DS_Store
