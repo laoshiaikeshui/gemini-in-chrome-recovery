@@ -6,6 +6,8 @@ Did Gemini disappear from Chrome again? This small Windows tool puts the three r
 
 ![Gemini in Chrome Recovery overview](docs/assets/gemini-chrome-recovery-overview.png)
 
+> **Before you start:** Make sure your current network can access Google services. This tool is mainly intended for people who could already use Gemini in Chrome but lost the entry after a Chrome update. It has not been verified as a way to enable the feature for the first time on an account or device, so that use is not guaranteed. Account eligibility, regional availability, server-side rollout, and organization policy are still controlled by Google.
+
 It only changes:
 
 - `is_glic_eligible`
@@ -33,7 +35,7 @@ Run it again whenever Chrome overwrites them.
 - Uses a temporary file, atomic replacement, and automatic rollback.
 - Needs no admin rights, network access, or third-party packages.
 
-This does not bypass Google account eligibility, server-side rollout, regional availability, or organization policy. Chrome or Google may change these internal fields again in a future update.
+Chrome or Google may change these internal fields again. If their structure changes, the tool stops instead of guessing what to edit.
 
 Built-in fixture tests are available with:
 

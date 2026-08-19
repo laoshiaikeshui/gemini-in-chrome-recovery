@@ -6,6 +6,8 @@ Chrome 里的 Gemini 入口又没了？这个 Windows 小工具会把相关的�
 
 ![Gemini in Chrome 一键恢复概览](docs/assets/gemini-chrome-recovery-overview.png)
 
+> **使用前说明：**请先连接到能够正常访问 Google 服务的网络。本工具主要适用于原本可以使用 Gemini in Chrome、但在 Chrome 更新后入口消失的情况。对于从未启用过该功能的账号或设备，能否通过本工具首次开启尚未验证，不保证有效。账号资格、地区支持、服务端灰度和组织策略仍由 Google 决定。
+
 它只会修改：
 
 - `is_glic_eligible`
@@ -33,7 +35,7 @@ Chrome 里的 Gemini 入口又没了？这个 Windows 小工具会把相关的�
 - 使用临时文件、原子替换和自动回滚。
 - 不需要管理员权限，不联网，也不安装依赖。
 
-它不会绕过 Google 账号资格、服务端灰度、地区支持或组织策略。Chrome 或 Google 以后也可能再次调整这些内部字段。
+Chrome 或 Google 以后可能再次调整这些内部字段；如果字段结构发生变化，本工具会停止，而不是猜测修改。
 
 需要检查工具本身时，可以运行内置模拟自测：
 
